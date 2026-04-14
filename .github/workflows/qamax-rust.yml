@@ -1,0 +1,127 @@
+name: QualityMax Rust Tests
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: 'Base URL for tests (leave empty for default)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: write
+  checks: write
+
+jobs:
+  test:
+    name: Run Cargo Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        # Auto-detected from Cargo.lock / go.mod by QualityMax.
+        # Add missing packages via CICDSetupConfig.apt_packages.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libatk1.0-dev libayatana-appindicator3-dev libcairo2-dev libgdk-pixbuf-2.0-dev libgit2-dev libglib2.0-dev libgtk-3-dev libjavascriptcoregtk-4.1-dev libpango1.0-dev libsoup-3.0-dev libsqlite3-dev libssh2-1-dev libssl-dev libwayland-dev libwebkit2gtk-4.1-dev libx11-dev libxdo-dev libzstd-dev pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry + target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run cargo test
+        id: cargotest
+        env:
+          BASE_URL: ${{ inputs.base_url || vars.QAMAX_BASE_URL || '' }}
+        run: |
+          set +e
+          cargo test --workspace --no-fail-fast 2>&1 | tee cargo-output.txt
+          TEST_EXIT_CODE=${PIPESTATUS[0]}
+          set -e
+
+          # Parse libtest summary lines: "test result: ok. N passed; M failed; K ignored; ..."
+          PASSED=$(grep -oP '\d+(?= passed)' cargo-output.txt | awk '{s+=$1} END {print s+0}')
+          FAILED=$(grep -oP '\d+(?= failed)' cargo-output.txt | awk '{s+=$1} END {print s+0}')
+          SKIPPED=$(grep -oP '\d+(?= ignored)' cargo-output.txt | awk '{s+=$1} END {print s+0}')
+          PASSED=${PASSED:-0}
+          FAILED=${FAILED:-0}
+          SKIPPED=${SKIPPED:-0}
+          TOTAL=$((PASSED + FAILED + SKIPPED))
+
+          if [ $TEST_EXIT_CODE -eq 0 ]; then
+            RESULT="passed"
+          else
+            RESULT="failed"
+          fi
+
+          echo "result=$RESULT" >> $GITHUB_OUTPUT
+          echo "passed=$PASSED" >> $GITHUB_OUTPUT
+          echo "failed=$FAILED" >> $GITHUB_OUTPUT
+          echo "total=$TOTAL" >> $GITHUB_OUTPUT
+          echo "exit_code=$TEST_EXIT_CODE" >> $GITHUB_OUTPUT
+
+          echo "Test Results: $PASSED/$TOTAL passed"
+          exit $TEST_EXIT_CODE
+
+      - name: Report results to QualityMax
+        if: always()
+        env:
+          QAMAX_API_KEY: ${{ secrets.QAMAX_API_KEY }}
+          QAMAX_PROJECT_ID: ${{ vars.QAMAX_PROJECT_ID || '182' }}
+        run: |
+          PAYLOAD=$(jq -n \
+            --arg project_id "$QAMAX_PROJECT_ID" \
+            --arg framework "rust_cargo" \
+            --arg result "${{ steps.cargotest.outputs.result || 'failed' }}" \
+            --argjson passed "${{ steps.cargotest.outputs.passed || 0 }}" \
+            --argjson failed "${{ steps.cargotest.outputs.failed || 0 }}" \
+            --argjson total "${{ steps.cargotest.outputs.total || 0 }}" \
+            --arg repo "${{ github.repository }}" \
+            --arg ref "${{ github.ref }}" \
+            --arg sha "${{ github.sha }}" \
+            --arg run_id "${{ github.run_id }}" \
+            '{
+              project_id: $project_id,
+              framework: $framework,
+              result: $result,
+              passed_tests: $passed,
+              failed_tests: $failed,
+              total_tests: $total,
+              github_context: {
+                repository: $repo,
+                ref: $ref,
+                sha: $sha,
+                run_id: $run_id
+              }
+            }')
+
+          HTTP_CODE=$(curl -s -o /tmp/qamax-response.txt -w "%{http_code}" \
+            -X POST "https://app.qualitymax.io/api/github-action/report-external" \
+            -H "X-API-Key: $QAMAX_API_KEY" \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD")
+
+          if [ "$HTTP_CODE" -ge 400 ]; then
+            echo "::warning::QualityMax report failed (HTTP $HTTP_CODE): $(cat /tmp/qamax-response.txt)"
+          else
+            echo "QualityMax report submitted (HTTP $HTTP_CODE)"
+          fi
+
+      - name: Upload test artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargotest-output
+          path: cargo-output.txt
+          retention-days: 30
